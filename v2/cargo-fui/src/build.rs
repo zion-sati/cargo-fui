@@ -316,9 +316,19 @@ fn build_native(options: &BuildOptions) -> Result<BuildResult> {
         &contract.application.name,
         contract.target.operating_system,
     ));
+    let standard_library = standard_library_link(
+        contract.target.operating_system,
+        standard_library_native_libraries(
+            &options.project_root,
+            &target_triple,
+            &generated_root,
+            contract.target.operating_system,
+        )?,
+    );
     link_native(
         &runtime.root,
         &rust_library,
+        &standard_library,
         &executable,
         contract.target.operating_system,
         macos_minimum_version,
@@ -763,9 +773,88 @@ fn home_remap_config(flag: Option<&str>) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// rustc's native-static-libs report, split for the link: the MSVC compiler driver takes the libraries and its linker
+/// the options (`/defaultlib:msvcrt`); the other drivers take the report as it is, except that on macOS the driver
+/// already links libSystem, which `-lSystem`, `-lc` and `-lm` name, and ld warns when they come again.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StandardLibraryLink {
+    driver: Vec<String>,
+    linker: Vec<String>,
+}
+
+fn standard_library_link(
+    operating_system: OperatingSystem,
+    report: Vec<String>,
+) -> StandardLibraryLink {
+    const LIBSYSTEM: &[&str] = &["-lSystem", "-lc", "-lm"];
+    match operating_system {
+        OperatingSystem::Windows => {
+            let (linker, driver) = report
+                .into_iter()
+                .partition(|item| item.starts_with('/') || item.starts_with('-'));
+            StandardLibraryLink { driver, linker }
+        }
+        OperatingSystem::MacOs => StandardLibraryLink {
+            driver: report
+                .into_iter()
+                .filter(|item| !LIBSYSTEM.contains(&item.as_str()))
+                .collect(),
+            linker: Vec::new(),
+        },
+        OperatingSystem::Linux => StandardLibraryLink {
+            driver: report,
+            linker: Vec::new(),
+        },
+    }
+}
+
+/// The native libraries the target's Rust standard library needs, as rustc reports them for a static library. The
+/// application's static library carries the standard library, so its link needs them, and they change between Rust
+/// releases (Rust 1.100's needs synchronization.lib on Windows). rustc runs in the project, as cargo does, so the
+/// report comes from the toolchain that built the application.
+fn standard_library_native_libraries(
+    project_root: &Path,
+    target_triple: &str,
+    scratch: &Path,
+    operating_system: OperatingSystem,
+) -> Result<Vec<String>> {
+    const PROBE: &str = "fui_standard_library_probe";
+    let report = scratch.join("native-static-libs.txt");
+    let probe = scratch.join(static_library_name(PROBE, operating_system));
+    let mut print = OsString::from("--print=native-static-libs=");
+    print.push(&report);
+    let output = rustc()
+        .current_dir(project_root)
+        .args(["--crate-type", "staticlib", "--crate-name", PROBE])
+        .args(["--target", target_triple])
+        .arg(print)
+        .arg("-o")
+        .arg(&probe)
+        .arg("-")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|source| process_error("rustc", source.to_string()))?;
+    if !output.status.success() {
+        return Err(process_error(
+            "rustc --print native-static-libs",
+            text_output(&output),
+        ));
+    }
+    let _ = fs::remove_file(&probe);
+    let libraries = fs::read_to_string(&report).map_err(|source| {
+        io_error(
+            "read the standard library's native libraries",
+            &report,
+            source,
+        )
+    })?;
+    Ok(libraries.split_whitespace().map(str::to_string).collect())
+}
+
 fn link_native(
     runtime: &Path,
     application_library: &Path,
+    standard_library: &StandardLibraryLink,
     executable: &Path,
     operating_system: OperatingSystem,
     macos_minimum_version: Option<&str>,
@@ -825,8 +914,10 @@ fn link_native(
             command.arg(format!("{library}.lib"));
         }
         command
+            .args(&standard_library.driver)
             .arg("/link")
-            .arg(format!("/OUT:{}", executable.display()));
+            .arg(format!("/OUT:{}", executable.display()))
+            .args(&standard_library.linker);
         command
     } else {
         let mut command = Command::new(env::var_os("CXX").unwrap_or_else(|| OsString::from("c++")));
@@ -856,6 +947,7 @@ fn link_native(
                 command.arg(format!("-l{library}"));
             }
         }
+        command.args(&standard_library.driver);
         let rpath = if operating_system == OperatingSystem::MacOs {
             "@executable_path/../Frameworks"
         } else {
@@ -1004,7 +1096,7 @@ fn host_target() -> Result<String> {
     if let Ok(target) = env::var("CARGO_BUILD_TARGET") {
         return Ok(target);
     }
-    let output = Command::new("rustc")
+    let output = rustc()
         .arg("-vV")
         .output()
         .map_err(|source| process_error("rustc", source.to_string()))?;
@@ -1016,6 +1108,11 @@ fn host_target() -> Result<String> {
         .find_map(|line| line.strip_prefix("host: "))
         .map(str::to_string)
         .ok_or_else(|| process_error("rustc -vV", "output has no host target"))
+}
+
+/// rustc as cargo runs it: `RUSTC` when it is set.
+fn rustc() -> Command {
+    Command::new(env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc")))
 }
 
 fn native_runtime_target(triple: &str) -> Result<NativeRuntimeTarget> {
@@ -1366,8 +1463,10 @@ mod tests {
         );
     }
     use super::{
-        deployment_target_for, home_remap_config, native_worker_rustflags,
-        paths_identify_same_file, read_web_asset, supplemental_system_libraries, OperatingSystem,
+        deployment_target_for, home_remap_config, host_target, native_worker_rustflags,
+        paths_identify_same_file, read_web_asset, standard_library_link,
+        standard_library_native_libraries, supplemental_system_libraries, OperatingSystem,
+        StandardLibraryLink,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -1438,6 +1537,80 @@ mod tests {
             vec!["oleaut32"]
         );
         assert!(supplemental_system_libraries(OperatingSystem::Linux, &declared).is_empty());
+    }
+
+    #[test]
+    fn windows_links_the_standard_library_libraries_and_passes_its_options_to_the_linker() {
+        let report = ["kernel32.lib", "synchronization.lib", "/defaultlib:msvcrt"]
+            .map(str::to_string)
+            .to_vec();
+
+        assert_eq!(
+            standard_library_link(OperatingSystem::Windows, report),
+            StandardLibraryLink {
+                driver: vec!["kernel32.lib".into(), "synchronization.lib".into()],
+                linker: vec!["/defaultlib:msvcrt".into()],
+            }
+        );
+        let report = ["-lgcc_s", "-lc"].map(str::to_string).to_vec();
+        assert_eq!(
+            standard_library_link(OperatingSystem::Linux, report.clone()),
+            StandardLibraryLink {
+                driver: report,
+                linker: Vec::new(),
+            }
+        );
+        let report = [
+            "-lSystem",
+            "-liconv",
+            "-lc",
+            "-lm",
+            "-framework",
+            "Security",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        assert_eq!(
+            standard_library_link(OperatingSystem::MacOs, report),
+            StandardLibraryLink {
+                driver: vec!["-liconv".into(), "-framework".into(), "Security".into()],
+                linker: Vec::new(),
+            },
+            "the driver links libSystem itself"
+        );
+    }
+
+    #[test]
+    fn the_toolchain_reports_the_standard_library_libraries_for_the_host() {
+        let scratch = std::env::temp_dir().join(format!(
+            "cargo-fui-standard-library-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&scratch).unwrap();
+        let operating_system = if cfg!(windows) {
+            OperatingSystem::Windows
+        } else if cfg!(target_os = "macos") {
+            OperatingSystem::MacOs
+        } else {
+            OperatingSystem::Linux
+        };
+
+        let libraries = standard_library_native_libraries(
+            &std::env::current_dir().unwrap(),
+            &host_target().unwrap(),
+            &scratch,
+            operating_system,
+        )
+        .unwrap();
+
+        assert!(!libraries.is_empty());
+        assert_eq!(
+            fs::read_dir(&scratch).unwrap().count(),
+            1,
+            "only the report stays"
+        );
+        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]

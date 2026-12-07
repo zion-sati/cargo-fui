@@ -2,7 +2,7 @@
 
 ## 0.4.2 - 2026-12-07
 
-- Updated verified upstream dependency pins.
+- cargo fui build links the native libraries that the Rust standard library needs, as rustc reports them for the toolchain in use, so native Windows applications build with Rust 1.100, whose standard library needs synchronization.lib.
 
 ## 0.4.0 - 2026-11-03
 
